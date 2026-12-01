@@ -101,6 +101,54 @@ test('guest display names persist without changing the session, identity, expiry
   }
 });
 
+test('anonymous editor colors persist per session without rotating cookies or changing screenplay text', async () => {
+  const dir = await mkdtemp('/tmp/screenwriter/screenplay-editor-colors-');
+  let server = await start(dir);
+  let database;
+  try {
+    const first = await fetch(`${server.base}/api/session`);
+    const identity = await first.json();
+    assert.match(identity.user.color, /^#[0-9a-f]{6}$/);
+    const cookie = first.headers.get('set-cookie').split(';')[0];
+    const other = await fetch(`${server.base}/api/session`);
+    const otherIdentity = await other.json();
+    const otherCookie = other.headers.get('set-cookie').split(';')[0];
+    const patch = (body, extra = {}) => fetch(`${server.base}/api/session`, {
+      method: 'PATCH', headers: { cookie, 'Content-Type': 'application/json', ...extra },
+      body: JSON.stringify(body),
+    });
+    for (const color of [undefined, null, 42, {}, 'red', '#abc', '#12345g', '#1234567', ' #112233']) {
+      assert.equal((await patch({ color })).status, 400, `invalid editor color ${JSON.stringify(color)}`);
+    }
+    const changed = await patch({ color: '#1F6FEB' });
+    assert.equal(changed.status, 200);
+    assert.equal(changed.headers.get('set-cookie'), null, 'the session cookie is not rotated');
+    assert.deepEqual(await changed.json(), { authMode: 'none', user: { ...identity.user, color: '#1f6feb' } });
+    assert.deepEqual(await (await fetch(`${server.base}/api/session`, { headers: { cookie } })).json(),
+      { authMode: 'none', user: { ...identity.user, color: '#1f6feb' } });
+    database = new DatabaseSync(path.join(dir, 'workspace.sqlite'));
+    const sessionId = createHash('sha256').update(cookie.split('=')[1]).digest('hex');
+    assert.equal(JSON.parse(database.prepare('SELECT user FROM sessions WHERE id=?').get(sessionId).user).color, '#1f6feb');
+    assert.deepEqual(await (await fetch(`${server.base}/api/session`, { headers: { cookie: otherCookie } })).json(), otherIdentity);
+    const created = await fetch(`${server.base}/api/documents`, {
+      method: 'POST', headers: { cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Colors', text: 'INT. ROOM - DAY\n\nMARA\nHello.\n' }),
+    });
+    const { id } = await created.json();
+    assert.equal((await patch({ color: '#b42318' })).status, 200);
+    assert.equal(await (await fetch(`${server.base}/api/documents/${id}/export.fountain`, { headers: { cookie } })).text(),
+      'INT. ROOM - DAY\n\nMARA\nHello.\n');
+    database.close(); database = null;
+    await server.close();
+    server = await start(dir);
+    assert.deepEqual(await (await fetch(`${server.base}/api/session`, { headers: { cookie } })).json(),
+      { authMode: 'none', user: { ...identity.user, color: '#b42318' } });
+  } finally {
+    database?.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('PDF keeps character cues and nested production emphasis bold', () => {
   const calls = [];
   let font = 'Courier';
@@ -336,6 +384,8 @@ test('OAuth denies protected HTTP routes, uploads and websocket upgrades', async
     const session = await (await fetch(`${server.base}/api/session`)).json();
     assert.deepEqual(session, { authMode: 'oauth', user: null });
     assert.equal((await fetch(`${server.base}/api/session`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Changed' }) })).status, 403);
+    assert.equal((await fetch(`${server.base}/api/session`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ color: '#1f6feb' }) })).status, 401);
+    assert.equal((await fetch(`${server.base}/api/session`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Changed', color: '#1f6feb' }) })).status, 403);
     for (const route of ['/api/documents', '/api/documents/anything/versions', '/api/documents/anything/export.pdf', '/uploads/test.png']) {
       assert.equal((await fetch(`${server.base}${route}`)).status, 401);
     }
@@ -656,7 +706,7 @@ test('suggestion decisions preserve proposal and existing annotation ranges with
   }
 });
 
-test('PDF layout formats a separate title page, dual dialogue, blanks, emphasis and synchronized pagination', () => {
+function recordPDF() {
   const calls = [];
   let page = 0, count = 1, font = 'Courier';
   const pdf = {
@@ -668,6 +718,27 @@ test('PDF layout formats a separate title page, dual dialogue, blanks, emphasis 
     bufferedPageRange() { return { start: 0, count }; },
     switchToPage(index) { page = index; return this; },
   };
+  return { calls, pdf };
+}
+
+test('PDF title page alignment moves the main fields without moving contact or script text', () => {
+  const text = 'Title: Project\nCredit: By\nAuthor: Ada\nSource: Novel\nContact: ada@example.com\nDraft Date: Nov 23\n\n!Action.';
+  for (const [alignment, factor] of [[undefined, 0.5], ['left', 0], ['right', 1]]) {
+    const { calls, pdf } = recordPDF();
+    writeScreenplay(pdf, text, 'Fallback', alignment);
+    for (const field of ['Project', 'By', 'Ada', 'Novel']) {
+      const call = calls.find(call => call.text === field);
+      assert.equal(call.page, 0);
+      assert.equal(call.x, 108 + (432 - pdf.widthOfString(field)) * factor);
+    }
+    assert.equal(calls.find(call => call.text === 'ada@example.com').x, 108);
+    assert.equal(calls.find(call => call.text === 'Nov 23').x, 540 - pdf.widthOfString('Nov 23'));
+    assert.equal(calls.find(call => call.text === 'Action.').x, 108);
+  }
+});
+
+test('PDF layout formats a separate title page, dual dialogue, blanks, emphasis and synchronized pagination', () => {
+  const { calls, pdf } = recordPDF();
   const text = `Title: **THE FILM**
 Credit: Written by
 Author: Ada Writer
@@ -682,7 +753,7 @@ BOB ^
 Right dialogue.
 
 
-!An *important* and _underlined_ action.
+!An *important* and _underlined_ action with _**one**_ and **_two_**.
 
 ===
 
@@ -713,8 +784,11 @@ ${'A long right dialogue. '.repeat(300)}
   assert.equal(action.y, left.y + 36, 'two intentional blank lines are preserved');
   assert.ok(calls.some(call => call.text === 'important' && call.font === 'Courier-Oblique'));
   assert.ok(calls.some(call => call.text === 'underlined' && call.underline));
+  for (const text of ['one', 'two']) {
+    assert.ok(calls.some(call => call.text === text && call.font === 'Courier-Bold' && call.underline));
+  }
   assert.equal(calls.find(call => call.text === 'Next page.').page, 2);
-  assert.ok(count > 3);
+  assert.ok(pdf.bufferedPageRange().count > 3);
   for (const call of calls.filter(call => call.y >= 54)) assert.ok(call.y + 12 <= 738, 'body stays inside page margins');
   assert.ok(calls.some(call => call.text === '2.' && call.page === 2 && call.y === 30));
   assert.ok(!calls.some(call => call.text === '1.' && call.y === 30));

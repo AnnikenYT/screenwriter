@@ -1,9 +1,11 @@
 <script setup>
 import { ref, shallowRef, computed, onMounted, onBeforeUnmount, nextTick, markRaw, watch } from 'vue'
-import { PanelLeftClose, PanelLeftOpen, List, UsersRound, MapPin, MessageSquare, NotebookPen, History, FileText, Plus, Upload, Download, ChevronDown, Columns2, AlignLeft, Pencil, Check, X, Undo2, Redo2, CircleHelp, Link, LogOut, LoaderCircle, Bold, Italic, Underline, ImagePlus, Moon, Sun, Keyboard, CircleArrowDown, RefreshCw } from 'lucide-vue-next'
+import { PanelLeftClose, PanelLeftOpen, List, UsersRound, MapPin, ChartNoAxesColumn, MessageSquare, NotebookPen, History, FileText, Plus, Upload, Download, ChevronDown, Columns2, AlignLeft, Pencil, Check, X, Undo2, Redo2, CircleHelp, Link, LogOut, LoaderCircle, Bold, Italic, Underline, ImagePlus, Palette, Keyboard, CircleArrowDown, RefreshCw } from 'lucide-vue-next'
+import AppearanceDialog from './components/AppearanceDialog.vue'
 import TextEditor from './components/TextEditor.vue'
 import ScreenplayPreview from './components/ScreenplayPreview.vue'
 import SheetPanel from './components/SheetPanel.vue'
+import StatsPanel from './components/StatsPanel.vue'
 import ReviewPanel from './components/ReviewPanel.vue'
 import VersionPanel from './components/VersionPanel.vue'
 import InlineComments from './components/InlineComments.vue'
@@ -14,13 +16,26 @@ import ShareDialog from './components/ShareDialog.vue'
 import { connect } from './lib/collaboration.js'
 import { api, download } from './lib/api.js'
 import { parseFountain } from '../shared/fountain.js'
+import { outlineEntries, sortOutline } from './lib/outline.js'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { useMobileLayout } from './lib/mobile.js'
 import { usePwa } from './lib/pwa.js'
 import { flushCollaboration } from './lib/sync-barrier.js'
+import { TITLE_PAGE_ALIGNMENTS, titlePageAlignment } from '../shared/preferences.js'
+import { defaultEditorColor, editorColorInk, isEditorColor } from '../shared/editor-colors.js'
+import { Settings, GitCommitHorizontal } from 'lucide-vue-next'
+import { writerRunAt } from './lib/line-blame-gutter.js'
 
 const session = ref(null)
+const alignmentStorageKey = 'screenwriter-title-page-alignment'
+const localAlignment = ref(titlePageAlignment(localStorage.getItem(alignmentStorageKey)))
+const alignment = computed(() => session.value?.user?.account
+  ? titlePageAlignment(session.value.preferences?.titlePageAlignment) : localAlignment.value)
+const settingsDialog = ref(null)
+const draftAlignment = ref(alignment.value)
+const savingPreferences = ref(false)
+const settingsError = ref('')
 const { mobile, keyboardOpen } = useMobileLayout()
 const { installed, updateAvailable, register: registerPwa, install: installPwa, applyUpdate: applyPwaUpdate } = usePwa()
 const mobilePane = ref('write')
@@ -28,12 +43,7 @@ const namePicker = ref(null)
 const installHelpOpen = ref(false)
 const updateHelpOpen = ref(false)
 const appUpdating = ref(false)
-const theme = ref(localStorage.getItem('theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'))
-watch(theme, value => {
-  document.documentElement.dataset.theme = value
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', value === 'dark' ? '#20261d' : '#f6f5f2')
-  localStorage.setItem('theme', value)
-}, { immediate: true })
+const appearance = ref(null)
 const loading = ref(true)
 const error = ref('')
 const documents = ref([])
@@ -53,6 +63,8 @@ const visibleDocuments = computed(() => session.value?.authMode !== 'oauth' ? do
 const managerOpen = ref(false)
 const roomUnavailable = ref(false)
 const currentId = ref('')
+const pdfURL = computed(() => `/api/documents/${currentId.value}/export.pdf`
+  + (session.value?.user?.account ? '' : `?titlePageAlignment=${alignment.value}`))
 const connection = shallowRef(null)
 const revision = ref(0)
 const source = ref('')
@@ -60,10 +72,25 @@ const blocks = shallowRef([])
 const synced = ref(false)
 const status = ref('connecting')
 const peers = ref([])
+const presencePeople = computed(() => {
+  const people = new Map()
+  for (const peer of peers.value) {
+    const key = peer.id || `${peer.name}\0${peer.color}`
+    if (!people.has(key)) people.set(key, { key, name: peer.name || 'Writer', color: peer.color || '#597d67', self: false })
+  }
+  return [{ key: 'self', name: session.value?.user?.name || 'You', color: session.value?.user?.color || '#597d67', self: true }, ...people.values()]
+})
+const presenceNames = computed(() => presencePeople.value.map(person => `${person.name}${person.self ? ' (you)' : ''}`).join(', '))
 const sidebar = ref(window.innerWidth > 900)
 const panel = ref('outline')
+const sceneSort = ref('script')
+const characterSort = ref('name')
 const mode = ref(localStorage.getItem('editor-mode') || 'live')
 const reviewMode = ref(false)
+const showBlame = ref(localStorage.getItem('screenwriter-line-blame') === 'true')
+const blameRuns = shallowRef(null)
+const blameStatus = ref('')
+let blameTimer, blameRequest
 const selection = ref({ from: 0, to: 0, text: '' })
 const cursor = ref({ line: 1, column: 1 })
 const editor = ref(null)
@@ -76,8 +103,12 @@ const lineComments = ref(null)
 const geometry = ref(null)
 const displaySource = ref('')
 const displayBlocks = computed(() => parseFountain(displaySource.value))
+const visibleBlame = computed(() => showBlame.value && mode.value === 'split' && displaySource.value === source.value
+  ? blameRuns.value : null)
+const cursorWriter = computed(() => visibleBlame.value?.[writerRunAt(visibleBlame.value, cursor.value.line)]?.writer)
 const profileOpen = ref(false)
 const writerName = ref('')
+const editorColor = ref('#2563eb')
 const savingName = ref(false)
 const imageLinkOpen = ref(false)
 let profileChannel
@@ -95,17 +126,38 @@ const tabs = [
   { id: 'outline', label: 'Outline', icon: List },
   { id: 'characters', label: 'Characters', icon: UsersRound },
   { id: 'locations', label: 'Locations', icon: MapPin },
+  { id: 'stats', label: 'Stats', icon: ChartNoAxesColumn },
   { id: 'review', label: 'Review', icon: MessageSquare },
   { id: 'scratchpad', label: 'Scratchpad', icon: NotebookPen },
   { id: 'versions', label: 'Versions', icon: History },
 ]
 const panelTitle = computed(() => tabs.find(t => t.id === panel.value)?.label)
-const outline = computed(() => blocks.value.filter(b => ['scene', 'section', 'synopsis'].includes(b.type)))
+const outline = computed(() => sortOutline(outlineEntries(blocks.value), sceneSort.value))
 const words = computed(() => source.value.trim() ? source.value.trim().split(/\s+/).length : 0)
 const activeComments = computed(() => { void revision.value; return connection.value ? [...connection.value.doc.getMap('comments').values()].filter(c => !c.parentId && !c.resolved).length + [...connection.value.doc.getMap('suggestions').values()].filter(s => s.status === 'pending').length : 0 })
 const scratchHtml = computed(() => { void revision.value; return DOMPurify.sanitize(marked.parse(connection.value?.scratchpad.toString() || '')) })
 const estimate = computed(() => Math.max(1, Math.ceil(blocks.value.filter(b => !['title', 'note', 'boneyard', 'section', 'synopsis'].includes(b.type)).reduce((n, b) => n + Math.max(1, b.text.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / (['dialogue', 'parenthetical'].includes(b.type) ? 35 : 60))), 0)), 0) / 55)))
 function notify(message) { error.value = message; clearTimeout(errorTimer); errorTimer = setTimeout(() => error.value = '', 9000) }
+function openSettings() {
+  draftAlignment.value = alignment.value
+  settingsError.value = ''
+  settingsDialog.value.showModal()
+}
+async function saveSettings() {
+  savingPreferences.value = true
+  settingsError.value = ''
+  try {
+    const titlePageAlignment = draftAlignment.value
+    if (session.value.user.account) {
+      session.value.preferences = await api('/api/preferences', { method: 'PATCH', body: { titlePageAlignment } })
+    } else {
+      localStorage.setItem(alignmentStorageKey, titlePageAlignment)
+      localAlignment.value = titlePageAlignment
+    }
+    settingsDialog.value.close()
+  } catch (e) { settingsError.value = e.message }
+  finally { savingPreferences.value = false }
+}
 function signInURL() { const id = new URL(location.href).searchParams.get('document'); return `/auth/login?returnTo=${encodeURIComponent(id ? '/?document=' + id : '/')}` }
 async function refreshDocuments() { documents.value = await api('/api/documents') }
 async function initialize() {
@@ -115,6 +167,7 @@ async function initialize() {
     if (shareToken.value) { await openSharedLink(); return }
     if (!session.value.user) return
     writerName.value = session.value.user.nameSet ? session.value.user.name : ''
+    editorColor.value = session.value.user.color || defaultEditorColor(session.value.user.id)
     await refreshDocuments()
     const requested = new URL(location.href).searchParams.get('document')
     if (requested && await openDocument(requested)) return
@@ -138,6 +191,9 @@ async function openSharedLink() {
   finally { openingShare.value = false }
 }
 function cleanup() {
+  clearTimeout(blameTimer)
+  blameRequest?.abort()
+  blameRuns.value = null
   clearTimeout(timer)
   clearTimeout(pendingFlushTimer)
   if (connection.value) {
@@ -190,6 +246,7 @@ async function openDocument(id) {
     }
   }
   documentUpdate = (_update, origin) => {
+    refreshBlame()
     revision.value++
     if (origin !== current.provider) {
       localVersion++
@@ -205,11 +262,13 @@ async function openDocument(id) {
     if (!value) return
     synced.value = true
     refresh()
+    refreshBlame()
     confirmPending()
   })
   current.provider.on('status', event => {
     if (token !== generation) return
     status.value = event.status
+    refreshBlame()
   })
   current.provider.on('connection-error', () => { if (!synced.value) error.value = 'Unable to connect. Check the server or sign in again.' })
   current.provider.on('connection-close', event => {
@@ -263,22 +322,77 @@ function renameTitle() {
 }
 function selectPanel(id) { panel.value = id; sidebar.value = true }
 function setMode(value) { mode.value = value; localStorage.setItem('editor-mode', value) }
+function toggleBlame() {
+  showBlame.value = !(showBlame.value && mode.value === 'split')
+  localStorage.setItem('screenwriter-line-blame', showBlame.value)
+  if (showBlame.value) setMode('split')
+}
+function refreshBlame(delay = 200, attempt = 0) {
+  clearTimeout(blameTimer)
+  blameRequest?.abort()
+  blameRequest = null
+  blameRuns.value = null
+  blameStatus.value = ''
+  const current = connection.value
+  if (!showBlame.value || mode.value !== 'split' || !synced.value || !current || roomUnavailable.value) return
+  if (status.value !== 'connected' || dirtyOffline.value) {
+    blameStatus.value = 'Line authorship is unavailable until edits sync.'
+    return
+  }
+  if (!globalThis.crypto?.subtle) {
+    blameStatus.value = 'Line authorship requires a secure connection.'
+    return
+  }
+  blameStatus.value = 'Loading line authorship…'
+  blameTimer = setTimeout(async () => {
+    const request = new AbortController()
+    blameRequest = request
+    try {
+      const [result, digest] = await Promise.all([
+        api(`/api/documents/${currentId.value}/blame`, { signal: request.signal }),
+        crypto.subtle.digest('SHA-256', new TextEncoder().encode(current.text.toString())),
+      ])
+      if (request.signal.aborted) return
+      const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+      if (hash !== result.hash) {
+        if (attempt < 3) refreshBlame(350, attempt + 1)
+        else blameStatus.value = 'Line authorship is unavailable until edits sync.'
+        return
+      }
+      let end = 0
+      blameRuns.value = result.runs.map(([count, writer]) => ({ end: end += count, writer }))
+      blameStatus.value = ''
+    } catch (error) {
+      if (!request.signal.aborted) blameStatus.value = `Line authorship unavailable: ${error.message}`
+    }
+  }, delay)
+}
+watch([showBlame, mode, dirtyOffline], () => refreshBlame())
 function onSelection(value, comment = false) { selection.value = value; if (comment) addComment() }
 async function addComment() { if (!canReview.value || roomUnavailable.value) return; await nextTick(); lineComments.value?.open() }
 async function decideSuggestion(suggestion, decision) {
   try { await api(`/api/documents/${currentId.value}/suggestions/${suggestion.id}/decide`, { method: 'POST', body: { decision } }) }
   catch (error) { notify(error.message) }
 }
-function editName() { writerName.value = session.value.user.name; profileOpen.value = true; nextTick(() => document.getElementById('writer-name')?.focus()) }
+function editProfile() {
+  writerName.value = session.value.user.nameSet ? session.value.user.name : ''
+  editorColor.value = session.value.user.color || defaultEditorColor(session.value.user.id)
+  profileOpen.value = true
+  nextTick(() => document.getElementById(session.value.user.account ? 'editor-color' : 'writer-name')?.focus())
+}
 function applyProfile(user) {
-  if (!user || !session.value?.user || (session.value.authMode !== 'none' && !session.value.user.guest) || user.id !== session.value.user.id) return
+  if (!user || !session.value?.user || user.id !== session.value.user.id) return
   session.value.user = user
-  connection.value?.provider.awareness.setLocalStateField('user', { name: user.name, color: user.color, colorLight: `${user.color}25` })
+  if (!isEditorColor(editorColor.value)) editorColor.value = user.color
+  connection.value?.provider.awareness.setLocalStateField('user', { id: user.id, name: user.name, color: user.color, colorLight: `${user.color}25` })
 }
 async function saveName() {
   savingName.value = true
   try {
-    const updated = await api('/api/session', { method: 'PATCH', body: { name: writerName.value } })
+    const color = isEditorColor(editorColor.value) ? editorColor.value.toLowerCase() : session.value.user.color
+    const body = { color }
+    if (!session.value.user.account) body.name = writerName.value
+    const updated = await api('/api/session', { method: 'PATCH', body })
     applyProfile(updated.user)
     profileChannel?.postMessage(updated.user)
     profileOpen.value = false
@@ -389,6 +503,7 @@ function workspaceError(event) { notify(event.detail) }
 function closeMenus(event) { if (!event.target.closest('.dropdown-anchor')) { filesOpen.value = false; exportOpen.value = false } }
 function beforeUnload(event) { if (dirtyOffline.value) { event.preventDefault(); event.returnValue = '' } }
 function hotkeys(event) {
+  if (appearance.value?.isOpen()) return
   if (event.key === 'Escape') { helpOpen.value = false; filesOpen.value = false; exportOpen.value = false; profileOpen.value = false; imageLinkOpen.value = false; namePicker.value = null; installHelpOpen.value = false; updateHelpOpen.value = false; if (mobile.value && sidebar.value) closeTools() }
   if (event.key === 'Tab' && mobile.value && sidebar.value && !profileOpen.value && !imageLinkOpen.value && !helpOpen.value && !installHelpOpen.value && !updateHelpOpen.value) {
     const tools = document.querySelector('.mobile-tools-open')
@@ -439,6 +554,7 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
   </div>
   <div v-else
     :class="['workspace', { 'is-mobile': mobile, 'keyboard-open': keyboardOpen, 'mobile-preview': mobile && mobilePane === 'preview', 'mobile-writing': mobile && mobilePane === 'write' }]"
+    :style="{ '--title-page-alignment': alignment }"
     :inert="appUpdating">
     <header class="topbar">
       <div class="document-controls">
@@ -482,12 +598,13 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
       </div>
       <div class="toolbar-actions">
         <a v-if="session.user.guest" class="text-button" :href="signInURL()">Sign in</a>
-        <div class="collaborators" :title="[session.user.name + ' (you)', ...peers.map(p => p.name)].join(', ')"><button
-            v-if="session.authMode === 'none' || session.user.guest" class="avatar" :style="{ background: session.user.color }"
-            aria-label="Set writer name" :title="`${session.user.name} · Set your name`" @click="editName">{{
-              session.user.name.slice(0, 1) }}</button><span v-else class="avatar"
-            :style="{ background: session.user.color }">{{ session.user.name.slice(0, 1) }}</span><span
-            v-for="(peer, i) in peers.slice(0, 3)" :key="i" class="avatar" :style="{ background: peer.color }">{{
+        <div class="collaborators" :title="presenceNames" :aria-label="`Collaborators: ${presenceNames}`"><button
+            class="avatar" :style="{ background: session.user.color, color: editorColorInk(session.user.color) }"
+            :aria-label="session.user.account ? 'Set editor color' : 'Set writer name'"
+            :title="`${session.user.name} · ${session.user.account ? 'Set your color' : 'Set your name'}`"
+            @click="editProfile">{{ session.user.name.slice(0, 1) }}</button><span
+            v-for="(peer, i) in peers.slice(0, 3)" :key="i" class="avatar" :title="peer.name"
+            :aria-label="peer.name" :style="{ background: peer.color, color: editorColorInk(peer.color) }">{{
               peer.name.slice(0, 1) }}</span><span v-if="peers.length > 3" class="avatar extra">+{{ peers.length - 3
             }}</span></div>
         <button class="icon-button share-button" :disabled="!synced"
@@ -503,7 +620,7 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
           </button>
           <div v-if="exportOpen" class="dropdown export-dropdown"><button @click="exportFountain">
               <FileText :size="15" />Fountain (.fountain)
-            </button><a :href="`/api/documents/${currentId}/export.pdf`" target="_blank" rel="noopener"
+            </button><a :href="pdfURL" target="_blank" rel="noopener"
               @click="exportOpen = false">
               <Download :size="15" />Screenplay PDF
             </a></div>
@@ -565,11 +682,10 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
               tab.label }}</span><span v-if="tab.id === 'review' && activeComments" class="rail-dot" />
           </button>
           <div class="rail-spacer" />
-          <button v-if="!mobile" class="rail-button"
-            :aria-label="theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'"
-            :title="theme === 'dark' ? 'Light mode' : 'Dark mode'" @click="theme = theme === 'dark' ? 'light' : 'dark'">
-            <Sun v-if="theme === 'dark'" :size="18" />
-            <Moon v-else :size="18" />
+          <button v-if="!mobile" class="rail-button" title="Settings" aria-label="Settings"
+            :disabled="savingPreferences" @click="openSettings"><Settings :size="18" /></button>
+          <button v-if="!mobile" class="rail-button" aria-label="Appearance" title="Appearance" @click="appearance.open()">
+            <Palette :size="18" />
           </button>
           <button v-if="!mobile" class="rail-button" title="Fountain reference" aria-label="Fountain reference"
             @click="helpOpen = true">
@@ -600,10 +716,18 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
           <div v-if="panel === 'outline'" class="outline panel-body">
             <div class="outline-summary"><span>{{ words.toLocaleString() }} words</span><span>~{{ estimate }} {{
               estimate === 1 ? 'page' : 'pages' }}</span></div>
-            <button v-for="(block, i) in outline" :key="block.from"
-              :class="['outline-item', block.type, { current: cursor.line >= block.startLine && cursor.line < (outline[i + 1]?.startLine || Infinity) }]"
-              @click="goTo(block.from)"><span v-if="block.type === 'scene'" class="outline-number">{{block.sceneNumber
-                || outline.slice(0, i + 1).filter(b => b.type === 'scene').length }}</span><span>{{
+            <label class="panel-sort outline-sort">Sort scenes
+              <select v-model="sceneSort">
+                <option value="script">Script order</option>
+                <option value="reverse">Reverse script order</option>
+                <option value="heading">Heading (A–Z)</option>
+                <option value="heading-desc">Heading (Z–A)</option>
+              </select>
+            </label>
+            <p v-if="sceneSort !== 'script' && outline.length" class="field-hint outline-sort">Sections and synopses are shown in script order only.</p>
+            <button v-for="{ block, number, nextLine } in outline" :key="block.from"
+              :class="['outline-item', block.type, { current: cursor.line >= block.startLine && cursor.line < nextLine }]"
+              @click="goTo(block.from)"><span v-if="number" class="outline-number">{{ number }}</span><span>{{
                   block.text.replace(/^#+\s*|^=\s*/, '') }}</span></button>
             <div v-if="!outline.length" class="empty-state">
               <List :size="25" />
@@ -611,9 +735,10 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
                 write.</small><code>INT. SOMEWHERE - DAY</code>
             </div>
           </div>
-          <SheetPanel v-else-if="['characters', 'locations'].includes(panel)" :key="currentId + panel"
+          <SheetPanel v-else-if="['characters', 'locations'].includes(panel)" :key="currentId + panel" v-model:sort="characterSort"
             :doc="connection.doc" :document-id="currentId" :kind="panel" :revision="revision" :blocks="blocks"
             @error="notify" @jump="goTo" />
+          <StatsPanel v-else-if="panel === 'stats'" :key="currentId" :blocks="blocks" @jump="goTo" />
           <ReviewPanel v-else-if="panel === 'review'" ref="review" :key="currentId" :doc="connection.doc"
             :document-id="currentId" :revision="revision" :selection="selection" :user="session.user" @error="notify"
             @jump="goTo" />
@@ -636,15 +761,19 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
                 Fountain</button></div>
           </div>
           <div class="mobile-extra-actions">
+            <button class="text-button" :aria-pressed="showBlame && mode === 'split'" @click="toggleBlame">
+              <GitCommitHorizontal :size="16" />Line authorship
+            </button>
+            <button class="text-button" :disabled="savingPreferences" @click="openSettings">
+              <Settings :size="16" />Settings
+            </button>
             <button v-if="canEdit" class="text-button" @click="reviewMode = !reviewMode">
               <Pencil :size="16" />{{ reviewMode ? 'Switch to editing' : 'Suggest edits' }}
             </button>
             <button v-if="session.authMode === 'oauth' && synced" class="text-button"
               @click="shareOpen = true">Share</button>
-            <button class="text-button" :aria-label="theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'"
-              @click="theme = theme === 'dark' ? 'light' : 'dark'">
-              <Sun v-if="theme === 'dark'" :size="16" />
-              <Moon v-else :size="16" />{{ theme === 'dark' ? 'Light' : 'Dark' }}
+            <button class="text-button" @click="appearance.open()">
+              <Palette :size="16" />Appearance
             </button>
             <button class="text-button" @click="helpOpen = true">
               <CircleHelp :size="16" />Syntax
@@ -708,10 +837,21 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
         </div>
         <div v-else class="editing-area">
           <div class="source-pane">
-            <div v-if="mode === 'split'" class="pane-heading">SOURCE</div>
+            <div v-if="mode === 'split' && !mobile" class="pane-heading source-heading"><span>SOURCE</span>
+              <button class="text-button blame-toggle" :aria-pressed="showBlame" aria-label="Line authorship" title="Show the last writer of each source line" @click="toggleBlame">
+                <GitCommitHorizontal :size="13" /> Line authorship
+              </button>
+            </div>
+            <p v-if="showBlame && mode === 'split' && (blameStatus || displaySource !== source)" class="blame-status" role="status">
+              {{ blameStatus || 'Line authorship is hidden while suggested changes are displayed.' }}
+            </p>
+            <p v-else-if="visibleBlame" class="blame-status">Last writer on line {{ cursor.line }}:
+              {{ cursorWriter ? `${cursorWriter.name} (${cursorWriter.key})` : 'Unknown' }}
+            </p>
             <div class="editor-with-review">
               <TextEditor ref="editor" :key="currentId" :ytext="connection.text"
                 :awareness="connection.provider.awareness" :user="session.user" :mode="mode" :review="reviewMode"
+                :blame-runs="visibleBlame"
                 :read-only="!canReview" @selection="onSelection" @cursor="cursor = $event" @geometry="geometry = $event"
                 @display="displaySource = $event" @error="notify" @decide="decideSuggestion" @link-image="linkImage"
                 @open-comment="lineComments?.reveal($event)" @scroll="syncScroll('source', $event)" />
@@ -735,19 +875,39 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
     <footer class="statusbar">
       <span :class="['connection-status', { offline: status !== 'connected' }]"><i />{{ status === 'connected' ? 'Live'
         : 'Reconnecting…' }}</span>
-      <span class="status-separator">·</span><span>{{ peers.length + 1 }} {{ peers.length ? 'collaborators' : 'writer'
-        }}</span>
+      <span class="status-separator">·</span>
+      <span class="presence-summary" :aria-label="`Collaborators: ${presenceNames}`"><span>{{ peers.length + 1 }} {{ peers.length ? 'collaborators' : 'writer'
+        }}</span><span class="presence-names"><span v-for="person in presencePeople" :key="person.key"
+            class="presence-person"><i :style="{ background: person.color }" />{{ person.name }}<em
+              v-if="person.self"> (you)</em></span></span></span>
       <span class="status-spacer" /><span class="status-hint">{{ dirtyOffline ? 'Unsynced edits · keep this tab open' :
         mode === 'live' ? 'Click a line to reveal its Fountain source' : 'Plain text, live preview' }}</span>
       <span class="status-spacer" /><span>{{ words.toLocaleString() }} words</span><span
         class="status-separator">·</span><span>Ln {{ cursor.line }}, Col {{ cursor.column }}</span>
     </footer>
     <input ref="importInput" type="file" accept=".fountain,.txt,text/plain" hidden @change="importFile" />
+    <dialog ref="settingsDialog" class="modal settings-dialog" aria-labelledby="settings-title" @keydown.stop>
+      <form @submit.prevent="saveSettings">
+        <h2 id="settings-title">Settings</h2>
+        <label class="field-label">Title page alignment
+          <select v-model="draftAlignment" :disabled="savingPreferences" autofocus>
+            <option v-for="option in TITLE_PAGE_ALIGNMENTS" :key="option" :value="option">{{ option[0].toUpperCase() + option.slice(1) }}</option>
+          </select>
+        </label>
+        <p>Applies to the rendered title page and PDF, without changing the Fountain source.</p>
+        <p v-if="settingsError" class="error-text" role="alert">{{ settingsError }}</p>
+        <footer>
+          <button type="button" class="text-button" @click="settingsDialog.close()">Cancel</button>
+          <button type="submit" class="primary-button" :disabled="savingPreferences">Save settings</button>
+        </footer>
+      </form>
+    </dialog>
   </div>
   <div v-if="error && session?.user" class="toast" role="status"><span>{{ error }}</span><button
       class="icon-button compact" aria-label="Dismiss notification" @click="error = ''">
       <X :size="14" />
     </button></div>
+  <AppearanceDialog ref="appearance" />
   <Teleport to="body">
     <div v-if="appUpdating" class="modal-backdrop" role="alert" aria-live="polite">
       <div class="modal app-update-progress">
@@ -790,15 +950,28 @@ onBeforeUnmount(() => { cleanup(); profileChannel?.close(); clearTimeout(errorTi
       <form class="modal writer-profile-modal" role="dialog" aria-modal="true" aria-labelledby="writer-profile-title"
         @submit.prevent="saveName">
         <header>
-          <h2 id="writer-profile-title">Your writer name</h2><button type="button" class="icon-button"
-            aria-label="Close writer profile" @click="profileOpen = false">
+          <h2 id="writer-profile-title">{{ session.user.account ? 'Your profile' : 'Your writer name' }}</h2>
+          <button type="button" class="icon-button" aria-label="Close writer profile" @click="profileOpen = false">
             <X :size="18" />
           </button>
         </header>
-        <p class="small muted">Shown to collaborators and on your new comments and suggestions. No account required.</p>
-        <label class="field-label" for="writer-name">Display name<input id="writer-name" v-model="writerName"
-            maxlength="60" autocomplete="nickname" required /></label>
-        <button class="primary-button" :disabled="savingName || !writerName.trim()">Save name</button>
+        <p v-if="session.user.account" class="small muted">Signed in as {{ session.user.name }}. Choose a color for
+          your cursor, selections and avatar.</p>
+        <p v-else class="small muted">Shown to collaborators and on your new comments and suggestions. No account
+          required.</p>
+        <label v-if="!session.user.account" class="field-label" for="writer-name">Display name<input id="writer-name"
+            v-model="writerName" maxlength="60" autocomplete="nickname" required /></label>
+        <div class="editor-color-field">
+          <label class="field-label" for="editor-color">Editor color<input id="editor-color" v-model="editorColor"
+              type="color" aria-label="Editor color" /></label>
+          <span class="editor-color-preview" :style="{ background: editorColor, color: editorColorInk(editorColor) }"
+            aria-hidden="true">{{ session.user.name.slice(0, 2).toUpperCase() }}</span>
+          <button type="button" class="text-button"
+            @click="editorColor = defaultEditorColor(session.user.id)">Use default</button>
+        </div>
+        <p class="small muted">Separate from character colors in the screenplay.</p>
+        <button class="primary-button"
+          :disabled="savingName || (!session.user.account && !writerName.trim())">{{ session.user.account ? 'Save color' : 'Save name' }}</button>
       </form>
     </div>
     <div v-if="helpOpen" class="modal-backdrop" @click.self="helpOpen = false">
@@ -852,3 +1025,10 @@ I wasn't sure you would.</pre>
   <ShareDialog v-if="shareOpen && connection" :document-id="currentId" :access="documentAccess" :title="titleInput" :user="session.user"
     @close="shareOpen = false" @changed="documentChanged" @error="notify" />
 </template>
+
+<style>
+.pane-heading.source-heading { display: flex; align-items: center; justify-content: space-between; }
+.source-heading .blame-toggle { white-space: nowrap; padding: .2rem .4rem; font-size: .7rem; }
+.source-heading button[aria-pressed="true"] { background: var(--accent-light); color: var(--accent); }
+.blame-status { margin: 0; padding: .3rem .6rem; background: var(--paper); font-size: .75rem; }
+</style>

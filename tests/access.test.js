@@ -11,6 +11,7 @@ import * as encoding from 'lib0/encoding'
 import * as sync from 'y-protocols/sync'
 import { createWorkspace } from '../server/index.js'
 import { createAccess, digest } from '../server/access.js'
+import { defaultEditorColor } from '../shared/editor-colors.js'
 import { relativeAnchor } from '../shared/anchors.js'
 import { flushCollaboration } from '../src/lib/sync-barrier.js'
 
@@ -68,11 +69,75 @@ async function fixture(t, options = {}) {
   }
   t.after(async () => { peers.forEach(peer => peer.close()); db.close(); await server.close(); await rm(directory, { recursive: true, force: true }) })
   return {
-    directory, db, client, register, connect, get base() { return base },
+    directory, get db() { return db }, client, register, connect, get base() { return base },
     async restart(mode = 'oauth') { peers.splice(0).forEach(peer => peer.close()); db.close(); await server.close(); await start(mode) },
   }
 }
 const document = { title: 'Private', text: 'INT. ROOM - DAY\n\nMARA\nHello.\n' }
+
+test('title page alignment is validated and stored per account across sessions and restarts', async t => {
+  const workspace = await fixture(t)
+  const alice = workspace.register('alice@example.test')
+  const bob = workspace.register('bob@example.test')
+  const anonymous = workspace.client()
+  const preferences = '/api/preferences'
+  assert.deepEqual((await alice.json('/api/session')).preferences, { titlePageAlignment: 'center' })
+  assert.equal((await anonymous.call(preferences, 'PATCH', { titlePageAlignment: 'left' })).status, 401)
+  for (const alignment of [undefined, 'justify', ['left'], null]) {
+    assert.equal((await alice.call(preferences, 'PATCH', { titlePageAlignment: alignment })).status, 400)
+  }
+  assert.deepEqual(await alice.json(preferences, 'PATCH', { titlePageAlignment: 'left', accountId: bob.user.id }), { titlePageAlignment: 'left' })
+  assert.deepEqual((await bob.json('/api/session')).preferences, { titlePageAlignment: 'center' })
+  await workspace.restart()
+  const secondSession = workspace.register('alice@example.test')
+  assert.notEqual(secondSession.cookie, alice.cookie)
+  assert.deepEqual((await secondSession.json('/api/session')).preferences, { titlePageAlignment: 'left' })
+  await secondSession.json(preferences, 'PATCH', { titlePageAlignment: 'right' })
+  assert.deepEqual((await alice.json('/api/session')).preferences, { titlePageAlignment: 'right' })
+})
+test('editor colors persist per account and link guest without touching screenplay data', async t => {
+  const f = await fixture(t)
+  const alice = f.register('colors-alice@example.com'), bob = f.register('colors-bob@example.com')
+  const aliceSession = await alice.json('/api/session'), bobSession = await bob.json('/api/session')
+  const existingSession = f.register('colors-alice@example.com')
+  assert.match(aliceSession.user.color, /^#[0-9a-f]{6}$/)
+  assert.match(bobSession.user.color, /^#[0-9a-f]{6}$/)
+  assert.notEqual(defaultEditorColor('editor-a'), defaultEditorColor('editor-b'))
+  assert.equal((await alice.call('/api/session', 'PATCH', {})).status, 403)
+  for (const color of [null, 42, {}, 'red', '#abc', '#12345g', '#1234567', ' #112233']) {
+    assert.equal((await alice.call('/api/session', 'PATCH', { color })).status, 400, `invalid editor color ${JSON.stringify(color)}`)
+  }
+  const changed = await alice.json('/api/session', 'PATCH', { color: '#1F6FEB' })
+  assert.deepEqual(changed.user, { ...aliceSession.user, color: '#1f6feb' })
+  assert.equal((await alice.json('/api/session')).user.color, '#1f6feb')
+  assert.equal((await existingSession.json('/api/session')).user.color, '#1f6feb')
+  assert.equal((await alice.call('/api/session', 'PATCH', { name: 'Not allowed' })).status, 403)
+  assert.equal((await bob.json('/api/session')).user.color, bobSession.user.color)
+
+  const { id } = await alice.json('/api/documents', 'POST', document)
+  await alice.json('/api/session', 'PATCH', { color: '#b42318' })
+  assert.equal(await (await alice.call(`/api/documents/${id}/export.fountain`)).text(), document.text)
+  await f.restart()
+  const secondSession = f.register('colors-alice@example.com')
+  assert.equal((await secondSession.json('/api/session')).user.color, '#b42318')
+  assert.equal((await secondSession.json('/api/documents')).length, 1)
+
+  const link = await secondSession.json(`/api/documents/${id}/shares`, 'POST', { kind: 'link', role: 'reviewer', canInvite: false, canExport: false })
+  const visitor = f.client(), other = f.client(), token = new URL(link.url).hash.slice(1)
+  await visitor.json('/api/shares/open', 'POST', { token })
+  await other.json('/api/shares/open', 'POST', { token })
+  const before = (await visitor.json('/api/session')).user, otherBefore = (await other.json('/api/session')).user
+  const guestChanged = await visitor.json('/api/session', 'PATCH', { color: '#0F766E' })
+  assert.deepEqual(guestChanged.user, { ...before, color: '#0f766e' })
+  assert.equal(guestChanged.user.nameSet, false)
+  assert.equal(f.db.prepare('SELECT name FROM share_sessions WHERE visitor_id=?').get(before.id).name, null)
+  const both = await visitor.json('/api/session', 'PATCH', { name: 'Color Guest', color: '#C2410C' })
+  assert.deepEqual(both.user, { ...before, name: 'Color Guest', nameSet: true, color: '#c2410c' })
+  assert.equal((await other.json('/api/session')).user.color, otherBefore.color)
+  await f.restart()
+  assert.deepEqual((await visitor.json('/api/session')).user, both.user)
+})
+
 const grant = (email, role = 'viewer', flags = {}) => ({ kind: 'user', email, role, canInvite: false, canExport: false, ...flags })
 
 test('link guests can save a name without changing identity, expiry, access or other guests', async t => {
@@ -330,6 +395,85 @@ test('guest editors can collaborate, and expiry closes an idle guest connection'
   const closed = new Promise(resolve => peer.provider.once('connection-close', event => { peer.provider.disconnect(); resolve(event) }))
   assert.equal((await closed).code, 4003)
   assert.equal((await guest.call(`/api/documents/${id}/export.fountain`)).status, 404)
+})
+
+test('line blame uses the authorized writer, survives concurrent edits/restart, and restores snapshot evidence', async t => {
+  const f = await fixture(t, { COMPACT_AFTER_UPDATES: '3' }), owner = f.register('owner@example.com')
+  const { id } = await owner.json('/api/documents', 'POST', { text: 'One\nTwo\nThree' })
+  const route = `/api/documents/${id}`
+  const getWriters = async (actor = owner) => {
+    const { runs } = await actor.json(`${route}/blame`)
+    return runs.flatMap(([n, writer]) => Array(n).fill(writer?.name ?? null))
+  }
+  const legacy = await owner.json(`${route}/versions`, 'POST', { label: 'Legacy' })
+  f.db.prepare('UPDATE versions SET line_blame=NULL WHERE id=?').run(legacy.id)
+  f.db.prepare('UPDATE documents SET line_blame=NULL WHERE id=?').run(id)
+  await f.restart()
+  assert.deepEqual(await getWriters(), [null, null, null])
+  assert.equal((await f.client().call(`${route}/blame`)).status, 401)
+  const link = await owner.json(`${route}/shares`, 'POST', { kind: 'link', role: 'editor', canInvite: false, canExport: true, expiresAt: Date.now() + 60000 })
+  const guest = f.client()
+  await guest.json('/api/shares/open', 'POST', { token: new URL(link.url).hash.slice(1) })
+  await guest.json('/api/session', 'PATCH', { name: 'Link writer' })
+  const a = await f.connect(owner, id), b = await f.connect(guest, id)
+  b.provider.awareness.setLocalStateField('user', { name: 'Forged', color: '#000000', id: owner.user.id })
+  a.doc.getText('screenplay').insert(3, '!')
+  b.doc.getText('screenplay').insert(7, '?')
+  await Promise.all([flushCollaboration(a.provider, a.doc), flushCollaboration(b.provider, b.doc)])
+  assert.deepEqual(await getWriters(guest), ['owner', 'Link writer', null])
+  const saved = await owner.json(`${route}/versions`, 'POST', { label: 'Known writers' })
+  const reviewer = f.register('reviewer@example.com')
+  await owner.json(`${route}/shares`, 'POST', grant(reviewer.user.email, 'reviewer'))
+  const source = 'One!\nTwo?\nThree'
+  const response = await reviewer.json(`${route}/review`, 'POST', { base: digest(source), changes: [{ from: source.length, to: source.length, replacement: '!' }] })
+  const reviewDoc = new Y.Doc()
+  Y.applyUpdate(reviewDoc, Buffer.from(response.update, 'base64'))
+  const [suggestion] = reviewDoc.getMap('suggestions').keys()
+  reviewDoc.destroy()
+  assert.deepEqual(await getWriters(), ['owner', 'Link writer', null])
+  await owner.json(`${route}/suggestions/${suggestion}/decide`, 'POST', { decision: 'accepted' })
+  assert.deepEqual(await getWriters(), ['owner', 'Link writer', 'owner'])
+  await f.restart()
+  assert.deepEqual(await getWriters(), ['owner', 'Link writer', 'owner'])
+  await owner.json(`${route}/versions/${saved.id}/restore`, 'POST')
+  await f.restart()
+  assert.deepEqual(await getWriters(), ['owner', 'Link writer', null])
+  await owner.json(`${route}/versions/${legacy.id}/restore`, 'POST')
+  assert.deepEqual(await getWriters(), [null, null, null])
+})
+
+test('line blame does not credit a socket for text released from an earlier unresolved delta', async t => {
+  const f = await fixture(t), owner = f.register('owner@example.com'), editor = f.register('editor@example.com')
+  const { id } = await owner.json('/api/documents', 'POST', { text: 'Original' })
+  const route = `/api/documents/${id}`
+  await owner.json(`${route}/shares`, 'POST', grant(editor.user.email, 'editor'))
+  const a = await f.connect(owner, id), b = await f.connect(editor, id)
+  const detached = new Y.Doc()
+  t.after(() => detached.destroy())
+  Y.applyUpdate(detached, Y.encodeStateAsUpdate(a.doc))
+  const text = detached.getText('screenplay')
+  const first = Y.encodeStateVector(detached)
+  text.insert(0, 'New')
+  const prefix = Y.encodeStateAsUpdate(detached, first)
+  const second = Y.encodeStateVector(detached)
+  text.insert(3, ' line\n')
+  const suffix = Y.encodeStateAsUpdate(detached, second)
+  const send = (provider, update) => {
+    const frame = encoding.createEncoder()
+    encoding.writeVarUint(frame, 0)
+    sync.writeUpdate(frame, update)
+    provider.ws.send(encoding.toUint8Array(frame))
+  }
+  send(b.provider, suffix)
+  await flushCollaboration(b.provider, b.doc)
+  assert.equal((await owner.json(`${route}/blame`)).hash, digest('Original'))
+  send(a.provider, prefix)
+  await flushCollaboration(a.provider, a.doc)
+  const result = await owner.json(`${route}/blame`)
+  assert.equal(result.hash, digest('New line\nOriginal'))
+  assert.deepEqual(result.runs.map(([count, writer]) => [count, writer?.name ?? null]), [[1, null], [1, 'owner']])
+  await f.restart()
+  assert.deepEqual(await owner.json(`${route}/blame`), result)
 })
 
 test('only owners transfer ownership and restoring content never restores revoked access', async t => {
